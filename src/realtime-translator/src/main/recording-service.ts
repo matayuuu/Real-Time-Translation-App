@@ -6,6 +6,7 @@ import {
   readdir,
   rm,
   stat,
+  truncate,
   writeFile,
 } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -26,6 +27,8 @@ interface RecordingSession {
   sampleRate: number;
   state: "recording" | "stopped";
   writeChain: Promise<void>;
+  writeFailed: boolean;
+  bytesWritten: number;
 }
 
 export class RecordingService {
@@ -60,6 +63,8 @@ export class RecordingService {
       sampleRate,
       state: "recording",
       writeChain: Promise.resolve(),
+      writeFailed: false,
+      bytesWritten: 0,
     });
 
     return { sessionId: id, startedAt, sampleRate };
@@ -92,10 +97,29 @@ export class RecordingService {
       payload.chunk.byteLength,
     );
     const path = this.recordingPath(session.directory);
+    let failure: { cause: unknown } | undefined;
     session.writeChain = session.writeChain.then(async () => {
-      await appendFile(path, bytes);
+      if (session.writeFailed) {
+        failure = { cause: new Error("The recording cannot accept more MP3 frames after a write failure.") };
+        return;
+      }
+      try {
+        await appendFile(path, bytes);
+        session.bytesWritten += bytes.length;
+      } catch (error) {
+        session.writeFailed = true;
+        failure = { cause: error };
+        try {
+          await truncate(path, session.bytesWritten);
+        } catch (rollbackError) {
+          throw new AggregateError([error, rollbackError], "Failed to restore the last complete MP3 write.");
+        }
+      }
     });
     await session.writeChain;
+    if (failure) {
+      throw failure.cause;
+    }
   }
 
   public async stop(sessionId: string): Promise<RecordingStopResult> {

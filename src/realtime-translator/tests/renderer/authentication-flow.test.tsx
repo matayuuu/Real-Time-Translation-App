@@ -15,6 +15,12 @@ const mocks = vi.hoisted(() => ({
   pipelineStop: vi.fn(),
   recordingStart: vi.fn(),
   recordingStop: vi.fn(),
+  recordingEncode: vi.fn(),
+  sendRecordedAudio: vi.fn(),
+  hasSentAudio: vi.fn(),
+  stopRecordedTracks: vi.fn(),
+  transcriptHandlers: new Map<"speaker" | "microphone", TranslationSessionCallbacks["onTranscript"]>(),
+  recordedTracks: { speaker: { enabled: true }, microphone: { enabled: true } },
   sessionStart: vi.fn(),
   sessionPause: vi.fn(),
   sessionResume: vi.fn(),
@@ -34,9 +40,20 @@ vi.mock("../../src/renderer/src/audio/audio-capture", () => ({
 }));
 vi.mock("../../src/renderer/src/recording/recording-controller", () => ({
   RecordingController: class {
+    constructor(_onError: (message: string) => void, onCommittedAudio: () => Promise<void>) {
+      mocks.recordingEncode.mockImplementation(onCommittedAudio);
+    }
     start = mocks.recordingStart;
     stop = mocks.recordingStop;
-    encode = vi.fn();
+    encode = mocks.recordingEncode;
+  },
+}));
+vi.mock("../../src/renderer/src/audio/recorded-audio-tracks", () => ({
+  RecordedAudioTracks: class {
+    tracks = mocks.recordedTracks;
+    send = mocks.sendRecordedAudio;
+    hasSentAudio = mocks.hasSentAudio;
+    stop = mocks.stopRecordedTracks;
   },
 }));
 vi.mock("../../src/renderer/src/realtime/translation-session", () => ({
@@ -45,7 +62,9 @@ vi.mock("../../src/renderer/src/realtime/translation-session", () => ({
       private source: "speaker" | "microphone",
       _track: unknown,
       private callbacks: TranslationSessionCallbacks,
-    ) {}
+    ) {
+      mocks.transcriptHandlers.set(source, callbacks.onTranscript);
+    }
     async start(secret?: TranslationSessionSecret) {
       await mocks.sessionStart(secret);
       this.callbacks.onState("connected");
@@ -133,6 +152,9 @@ describe("browser authentication flow", () => {
     mocks.pipelineResume.mockResolvedValue(undefined);
     mocks.pipelineStop.mockResolvedValue(undefined);
     mocks.recordingStart.mockResolvedValue(undefined);
+    mocks.hasSentAudio.mockReturnValue(true);
+    mocks.sendRecordedAudio.mockResolvedValue(undefined);
+    mocks.transcriptHandlers.clear();
     mocks.recordingStop.mockResolvedValue({ sessionId: "session-1", byteLength: 128 });
     mocks.sessionStart.mockResolvedValue(undefined);
     mocks.prepareResume.mockResolvedValue(undefined);
@@ -160,6 +182,34 @@ describe("browser authentication flow", () => {
       .toBeLessThan(mocks.capture.mock.invocationCallOrder[0]!);
     expect(mocks.sessionStart).toHaveBeenCalledTimes(2);
     expect(mocks.sessionStart).toHaveBeenCalledWith(secret);
+  });
+
+  it("hides each source's subtitles before recorded audio is sent and after recording is interrupted", async () => {
+    mocks.hasSentAudio.mockReturnValue(false);
+    await clickStart();
+    await screen.findByRole("button", { name: "STOP" });
+    expect(screen.queryByText("speaker original")).toBeNull();
+    expect(screen.queryByText("microphone original")).toBeNull();
+    mocks.hasSentAudio.mockImplementation((source) => source === "speaker");
+    const emit = mocks.transcriptHandlers.get("speaker")!;
+    act(() => emit({
+      source: "speaker", side: "input", kind: "done", text: "saved audio", itemId: "saved",
+    }));
+    expect(screen.getByText("saved audio")).toBeTruthy();
+    await act(async () => mocks.pipelineStart.mock.calls[0]![1].onError("device disconnected"));
+    act(() => emit({
+      source: "speaker", side: "input", kind: "done", text: "late response", itemId: "late",
+    }));
+    expect(screen.queryByText("late response")).toBeNull();
+    expect(screen.getByText("saved audio")).toBeTruthy();
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("録音中断");
+    expect(screen.getByRole("alert")).toHaveTextContent("device disconnected");
+    expect(mocks.stopRecordedTracks).toHaveBeenCalled();
+    vi.mocked(bridge.recording.export).mockResolvedValue({ canceled: false, outputPath: "recording.mp3", kind: "audio" });
+    fireEvent.click(screen.getByRole("button", { name: /音声ファイルを保存/ }));
+    await screen.findByText("recording.mp3");
+    expect(dialog).toHaveTextContent("録音中断");
   });
 
   it.each(["認証をキャンセルしました。", "接続先テナントを特定できません。"])(

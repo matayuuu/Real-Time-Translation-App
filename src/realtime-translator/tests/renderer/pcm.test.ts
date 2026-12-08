@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   floatToPcm16,
-  mixMono,
+  hasPcmSignal,
 } from "../../src/renderer/src/recording/pcm";
 
 describe("PCM helpers", () => {
@@ -12,18 +12,12 @@ describe("PCM helpers", () => {
     ).toEqual([-32768, -32768, 0, 32767, 32767]);
   });
 
-  it("creates an aligned half-gain mono mix", () => {
-    const mixed = mixMono(
-      new Float32Array([1, -1, 0.5]),
-      new Float32Array([1, 1, -0.5]),
-    );
-
-    expect(Array.from(mixed)).toEqual([1, 0, 0]);
+  it("distinguishes captured signal from zero or sub-PCM16 noise", () => {
+    expect(hasPcmSignal(new Float32Array([0, 1e-8, -1e-8]))).toBe(false);
+    expect(hasPcmSignal(new Float32Array([0, -0.3]))).toBe(true);
   });
 
-  it("rejects buffers with different lengths", () => {
-    expect(() =>
-      mixMono(new Float32Array(1), new Float32Array(2)),
-    ).toThrow("equal length");
+  it("does not silently encode invalid samples as silence", () => {
+    expect(() => floatToPcm16(new Float32Array([NaN]))).toThrow("無効な音声");
   });
 });

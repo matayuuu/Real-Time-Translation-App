@@ -33,14 +33,9 @@ class CaptureProcessor extends AudioWorkletProcessor {
       if (this.offset === this.batchSize) {
         const speaker = this.speaker;
         const microphone = this.microphone;
-        const mix = new Float32Array(this.batchSize);
-        for (let index = 0; index < this.batchSize; index += 1) {
-          const value = (speaker[index] + microphone[index]) * 0.5;
-          mix[index] = Math.max(-1, Math.min(1, value));
-        }
         this.port.postMessage(
-          { speaker, microphone, mix },
-          [speaker.buffer, microphone.buffer, mix.buffer],
+          { speaker, microphone },
+          [speaker.buffer, microphone.buffer],
         );
         this.speaker = new Float32Array(this.batchSize);
         this.microphone = new Float32Array(this.batchSize);

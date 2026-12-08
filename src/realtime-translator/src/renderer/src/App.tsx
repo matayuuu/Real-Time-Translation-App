@@ -25,6 +25,7 @@ import {
   listMicrophones,
   type CapturedAudio,
 } from "./audio/audio-capture";
+import { RecordedAudioTracks } from "./audio/recorded-audio-tracks";
 import { RecordingController } from "./recording/recording-controller";
 import {
   TranslationSession,
@@ -486,6 +487,7 @@ interface ExportPanelProps {
   transcriptAvailable: boolean;
   savedOutput: string | null;
   error: string | null;
+  recordingFailure?: string | null;
   authenticationStatus?: AuthenticationStatus | null;
   cancellingAuthentication?: boolean;
   onCancelAuthentication?(): void;
@@ -503,6 +505,7 @@ export function ExportPanel({
   transcriptAvailable,
   savedOutput,
   error,
+  recordingFailure = null,
   authenticationStatus = null,
   cancellingAuthentication = false,
   onCancelAuthentication,
@@ -534,10 +537,12 @@ export function ExportPanel({
         aria-busy={busy}
       >
         <div className="export-panel__intro">
-          <p className="eyebrow">SESSION COMPLETE</p>
+          <p className="eyebrow">{recordingFailure ? "録音中断" : "SESSION COMPLETE"}</p>
           <h2 id="export-title">音声ファイルを保存しますか？</h2>
           <p>
-            相手と自分をミックスした MP3 を保存します。必要な Markdown を追加で選択できます。
+            {recordingFailure
+              ? "中断までに記録できた範囲を MP3 として保存できます。"
+              : "相手と自分を収めた MP3 を保存します。必要な Markdown を追加で選択できます。"}
           </p>
         </div>
         <div className="export-controls">
@@ -590,8 +595,10 @@ export function ExportPanel({
               選択時だけ会話ログを Luna へ送信します。音声は追加送信しません。
             </p>
           )}
-          {error ? (
-            <div className="global-message global-message--error">{error}</div>
+          {recordingFailure || error ? (
+            <div className="global-message global-message--error" role="alert">
+              {[recordingFailure, error].filter(Boolean).join(" / ")}
+            </div>
           ) : null}
           <div className="export-actions">
             <button
@@ -604,7 +611,7 @@ export function ExportPanel({
               <small>
                 {bundleRequested
                   ? "一意フォルダーに MP3 と Markdown を保存"
-                  : "一意な名前で混合 MP3 を保存"}
+                  : "一意な名前でステレオ MP3 を保存"}
               </small>
             </button>
             <button
@@ -664,6 +671,7 @@ export function App(): React.JSX.Element {
     Record<AudioSource, string | null>
   >({ speaker: null, microphone: null });
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [recordingFailure, setRecordingFailure] = useState<string | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [recordingResult, setRecordingResult] =
     useState<RecordingStopResult | null>(null);
@@ -677,6 +685,7 @@ export function App(): React.JSX.Element {
 
   const capturedRef = useRef<CapturedAudio | null>(null);
   const pipelineRef = useRef<AudioPipeline | null>(null);
+  const recordedTracksRef = useRef<RecordedAudioTracks | null>(null);
   const recorderRef = useRef<RecordingController | null>(null);
   const sessionsRef = useRef<
     Partial<Record<AudioSource, TranslationSession>>
@@ -684,6 +693,8 @@ export function App(): React.JSX.Element {
   const startedAtRef = useRef<number | null>(null);
   const accumulatedElapsedMsRef = useRef(0);
   const startingRef = useRef(false);
+  const stoppingRef = useRef(false);
+  const recordingFailureRef = useRef<string | null>(null);
 
   const refreshMicrophones = useCallback(async (): Promise<void> => {
     try {
@@ -765,16 +776,6 @@ export function App(): React.JSX.Element {
 
   const stopResources = useCallback(async (): Promise<RecordingStopResult | null> => {
     const failures: string[] = [];
-    const sessionResults = await Promise.allSettled(
-      Object.values(sessionsRef.current).map((session) => session.close()),
-    );
-    for (const result of sessionResults) {
-      if (result.status === "rejected") {
-        failures.push(errorMessage(result.reason));
-      }
-    }
-    sessionsRef.current = {};
-
     if (pipelineRef.current) {
       try {
         await pipelineRef.current.stop();
@@ -795,6 +796,17 @@ export function App(): React.JSX.Element {
       }
       recorderRef.current = null;
     }
+    const sessionResults = await Promise.allSettled(
+      Object.values(sessionsRef.current).map((session) => session.close()),
+    );
+    for (const result of sessionResults) {
+      if (result.status === "rejected") {
+        failures.push(errorMessage(result.reason));
+      }
+    }
+    sessionsRef.current = {};
+    recordedTracksRef.current?.stop();
+    recordedTracksRef.current = null;
     setLevels({ speaker: 0, microphone: 0 });
     if (failures.length > 0) {
       setGlobalError(failures.join(" / "));
@@ -814,6 +826,8 @@ export function App(): React.JSX.Element {
 
     startingRef.current = true;
     setPhase("starting");
+    recordingFailureRef.current = null;
+    setRecordingFailure(null);
     setGlobalError(null);
     setSourceErrors({ speaker: null, microphone: null });
     setConnections(INITIAL_CONNECTIONS);
@@ -835,39 +849,27 @@ export function App(): React.JSX.Element {
       capturedRef.current = captured;
       await refreshMicrophones();
 
-      const recorder = new RecordingController((message) => {
-        setGlobalError(`MP3 録音エラー: ${message}`);
-      });
-      const pipeline = new AudioPipeline();
-      pipelineRef.current = pipeline;
-      let pipelineReady = false;
-      const pendingPcm: Parameters<RecordingController["encode"]>[0][] = [];
-      const sampleRate = await pipeline.start(captured, {
-        onPcm(batch) {
-          if (pipelineReady) {
-            recorder.encode(batch);
-          } else {
-            pendingPcm.push(batch);
-          }
-        },
-        onLevel(source, level) {
-          setLevels((current) => ({ ...current, [source]: level }));
-        },
-        onError(message) {
-          setGlobalError(message);
-        },
-      });
-      await recorder.start(sampleRate);
+      const recordedTracks = new RecordedAudioTracks();
+      recordedTracksRef.current = recordedTracks;
+      const reportRecordingFailure = (message: string): void => {
+        if (recordingFailureRef.current) {
+          return;
+        }
+        recordingFailureRef.current = `録音を中断しました。新しい字幕は表示されません。${message}`;
+        setRecordingFailure(recordingFailureRef.current);
+        recordedTracks.stop();
+      };
+      const recorder = new RecordingController(
+        reportRecordingFailure,
+        (batch) => recordedTracks.send(batch),
+      );
+      await recorder.start();
       recorderRef.current = recorder;
-      pipelineReady = true;
-      pendingPcm.splice(0).forEach((batch) => recorder.encode(batch));
 
       const createSession = (source: AudioSource): TranslationSession =>
         new TranslationSession(
           source,
-          source === "speaker"
-            ? captured.speakerTrack
-            : captured.microphoneTrack,
+          recordedTracks.tracks[source],
           {
             onState(state) {
               setConnections((current) => ({ ...current, [source]: state }));
@@ -876,7 +878,9 @@ export function App(): React.JSX.Element {
               }
             },
             onTranscript(event) {
-              dispatchTranscript(event);
+              if (!recordingFailureRef.current && recordedTracks.hasSentAudio(source)) {
+                dispatchTranscript(event);
+              }
             },
             onFinalize() {
               dispatchTranscript({ type: "finalize-source", source });
@@ -899,6 +903,19 @@ export function App(): React.JSX.Element {
         speakerSession.start(speakerSecret),
         microphoneSession.start(microphoneSecret),
       ]);
+      const pipeline = new AudioPipeline();
+      pipelineRef.current = pipeline;
+      await pipeline.start(captured, {
+        onPcm(batch) {
+          if (!recordingFailureRef.current) {
+            recorder.encode(batch);
+          }
+        },
+        onLevel(source, level) {
+          setLevels((current) => ({ ...current, [source]: level }));
+        },
+        onError: reportRecordingFailure,
+      });
 
       startedAtRef.current = Date.now();
       setElapsedSeconds(0);
@@ -1008,10 +1025,11 @@ export function App(): React.JSX.Element {
     }
   };
 
-  const stop = async (): Promise<void> => {
-    if (phase !== "running" && phase !== "paused") {
+  const stop = useCallback(async (): Promise<void> => {
+    if (stoppingRef.current || (phase !== "running" && phase !== "paused")) {
       return;
     }
+    stoppingRef.current = true;
     if (phase === "running" && startedAtRef.current !== null) {
       accumulatedElapsedMsRef.current += Date.now() - startedAtRef.current;
       startedAtRef.current = null;
@@ -1020,17 +1038,23 @@ export function App(): React.JSX.Element {
       );
     }
     setPhase("stopping");
-    // Mark sessions closed before cancelling login so queued reconnects cannot restart it.
-    const stopping = stopResources();
+    const result = await stopResources();
     try {
       await window.desktop.authentication.cancel();
     } catch (error) {
-      setGlobalError(`認証を中止できませんでした: ${errorMessage(error)}`);
+      const message = `認証を中止できませんでした: ${errorMessage(error)}`;
+      setGlobalError((previous) => previous ? `${previous} / ${message}` : message);
     }
-    const result = await stopping;
     setRecordingResult(result);
     setPhase(result ? "finished" : "error");
-  };
+    stoppingRef.current = false;
+  }, [phase, stopResources]);
+
+  useEffect(() => {
+    if (recordingFailure && (phase === "running" || phase === "paused")) {
+      void stop();
+    }
+  }, [recordingFailure, phase, stop]);
 
   const exportRecording = async (
     options: ConversationExportOptions,
@@ -1094,6 +1118,7 @@ export function App(): React.JSX.Element {
     try {
       await window.desktop.recording.discard(recordingResult.sessionId);
       setRecordingResult(null);
+      setRecordingFailure(null);
       setSavedOutput(null);
       accumulatedElapsedMsRef.current = 0;
       startedAtRef.current = null;
@@ -1263,7 +1288,10 @@ export function App(): React.JSX.Element {
         </div>
       ) : null}
       {globalError && globalError !== authenticationStatus?.message ? (
-        <div className="global-message global-message--error">{globalError}</div>
+        <div className="global-message global-message--error" role={recordingResult ? undefined : "alert"}>{globalError}</div>
+      ) : null}
+      {recordingFailure && !recordingResult ? (
+        <div className="global-message global-message--error" role="alert">{recordingFailure}</div>
       ) : null}
 
       {showConsentNotice ? (
@@ -1314,6 +1342,7 @@ export function App(): React.JSX.Element {
           transcriptAvailable={transcriptAvailable}
           savedOutput={savedOutput}
           error={globalError}
+          recordingFailure={recordingFailure}
           authenticationStatus={authenticationStatus}
           cancellingAuthentication={cancellingAuthentication}
           onCancelAuthentication={() => void cancelAuthentication()}

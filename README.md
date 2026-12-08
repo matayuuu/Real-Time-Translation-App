@@ -11,7 +11,7 @@ Windows 11 上で動く、オンライン会議、通話、動画や配信向け
 - 2 系統を並べたリアルタイム transcript
 - ウィンドウ全体の透過率スライダーと最前面への固定
 - 会話の一時停止、再開、終了
-- 相手と自分を混ぜた MP3 の一意名保存
+- 相手と自分を左右に分けたステレオ MP3 の一意名保存
 - 日本語の会話要約と Next Actions の Markdown 出力（任意）
 - Microsoft Entra ID / Azure RBAC による keyless 接続
 - Terraform と PowerShell による Azure リソースの setup / cleanup

@@ -2,11 +2,12 @@
 
 import { Mp3Encoder } from "@breezystack/lamejs";
 
-import { floatToPcm16 } from "./pcm";
+import type { PcmBatch } from "../audio/audio-capture";
+import { floatToPcm16, MP3_BITRATE_KBPS, RECORDING_SAMPLE_RATE } from "./pcm";
 
 type WorkerInput =
-  | { type: "initialize"; sampleRate: number; bitrate: number }
-  | { type: "encode"; samples: Float32Array }
+  | { type: "initialize" }
+  | ({ type: "encode" } & PcmBatch)
   | { type: "flush" };
 
 type WorkerOutput =
@@ -34,14 +35,7 @@ self.onmessage = (event: MessageEvent<WorkerInput>): void => {
   try {
     const message = event.data;
     if (message.type === "initialize") {
-      if (
-        !Number.isInteger(message.sampleRate) ||
-        message.sampleRate < 8_000 ||
-        message.sampleRate > 96_000
-      ) {
-        throw new Error(`Unsupported sample rate: ${message.sampleRate}.`);
-      }
-      encoder = new Mp3Encoder(1, message.sampleRate, message.bitrate);
+      encoder = new Mp3Encoder(2, RECORDING_SAMPLE_RATE, MP3_BITRATE_KBPS);
       emit({ type: "ready" });
       return;
     }
@@ -51,7 +45,10 @@ self.onmessage = (event: MessageEvent<WorkerInput>): void => {
     }
 
     if (message.type === "encode") {
-      emitEncoded(encoder.encodeBuffer(floatToPcm16(message.samples)));
+      emitEncoded(encoder.encodeBuffer(
+        floatToPcm16(message.speaker),
+        floatToPcm16(message.microphone),
+      ));
       return;
     }
 
